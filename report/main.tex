@@ -1,0 +1,205 @@
+\documentclass{article}
+\usepackage{amsmath,amsthm,amssymb}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[english]{babel}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage[hyperfootnotes=false]{hyperref}
+
+
+\title{Attention-Based Hallucination Detection in RAG:\\ Does It Transfer Across Corpora?}
+\author{Alina Tomilova}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+\begin{abstract}
+We study hallucination detection in retrieval-augmented generation (RAG) with attention-based features in the spirit of Lookback Lens and compare them with a fine-tuned ModernBERT encoder and simple baselines on RAGTruth and HaluEval. Within a corpus, attention features reach an AUC-ROC of 0.87 on RAGTruth, above ModernBERT for all three training seeds, and 0.99 on a length-matched HaluEval subset, where the encoder is comparable depending on the seed. Across corpora the picture changes: ModernBERT is close to chance level, attention features degrade, and word overlap between answer and context transfers best from RAGTruth to HaluEval. A few hundred labelled target examples recover part of the gap.
+Code: \url{https://github.com/alinatomilova/rag-hallucination-lookback}
+\end{abstract}
+
+\section{Introduction}
+RAG systems are expected to answer from retrieved passages, yet language models still produce claims that the passages do not support. A detector is useful in practice only if it works on data other than the data it was trained on. We therefore ask: (i) how well do attention features detect hallucinations compared with a fine-tuned encoder and simple baselines; (ii) does this hold under cross-corpus transfer; (iii) do additional attention statistics and simple features help; (iv) how many labelled target examples are needed to adapt a detector. We do not propose a new method: this is a study of a known approach with an emphasis on transfer and baselines.
+
+\subsection{Team}
+\textbf{Alina Tomilova} carried out the experiments and prepared this report.
+
+\section{Related Work}
+\label{sec:related}
+Lookback Lens \cite{chuang2024lookback} detects contextual hallucinations with a linear classifier over the share of attention paid to the context rather than to the generated tokens. ReDeEP \cite{sun2025redeep} also relies on model internals to separate the use of external context from parametric knowledge. An alternative is a supervised encoder that reads the context and the answer, such as LettuceDetect \cite{kovacs2025lettucedetect}, built on ModernBERT \cite{warner2024modernbert}. RAGTruth \cite{niu2024ragtruth} and HaluEval \cite{li2023halueval} are the benchmarks we use. Published scores are not directly comparable with ours because the subsets and protocols differ.
+
+\section{Model Description}
+\subsection{Attention features}
+The context, question and an existing answer are fed to Qwen2.5-1.5B-Instruct \cite{qwen2024} (teacher forcing, \texttt{float32}). For layer $l$, head $h$ and answer token $t$, let $A_{\text{prompt}}$ and $A_{\text{new}}$ be the attention mass on the prompt and on the previously processed answer tokens:
+\[
+r^{l,h}_t=\frac{A^{l,h}_{\text{prompt},t}}{A^{l,h}_{\text{prompt},t}+A^{l,h}_{\text{new},t}} .
+\]
+The \emph{lookback ratio} is the mean of $r^{l,h}_t$ over answer tokens ($28\times12=336$ features). We add (a) the standard deviation of $r^{l,h}_t$ and the mean of its lowest 10\% values, and (b) the entropy of attention restricted to the $n$ context tokens, normalised by $\log n$ and averaged over answer tokens. A logistic regression is trained on the features; its regularisation strength $C\in\{0.001,0.01,0.1,1\}$ is chosen on the validation split.
+
+\subsection{Fine-tuned encoder}
+ModernBERT-base \cite{warner2024modernbert} receives the pair (context and question, answer) and is fine-tuned for binary classification with the Hugging Face \texttt{Trainer}: 3 epochs, batch size 8, AdamW with learning rate $2\cdot10^{-5}$ and weight decay 0.01, linear schedule with 10\% warm-up, mixed precision, maximum length 2048 (no example was truncated). The epoch is chosen by validation AUC-ROC. We use this model because it handles long inputs, fits on a single T4 GPU, and underlies LettuceDetect \cite{kovacs2025lettucedetect}.
+
+\section{Dataset}
+\textbf{RAGTruth}\footnote{\url{https://github.com/ParticleMedia/RAGTruth}} \cite{niu2024ragtruth}: the QA task, responses with \texttt{quality = good}. We keep the official test split and hold out 10\% of training sources for validation. An answer is positive if it has at least one annotated hallucinated span.
+
+\textbf{HaluEval QA}\footnote{\url{https://github.com/RUCAIBox/HaluEval}} \cite{li2023halueval}: each item has a right and a hallucinated answer. Hallucinated answers are much longer (median 9 words against 2), so we sample 1000 answers per class with identical distributions of length in words and split them 70/10/20 by question. Scores on this subset do not describe the full benchmark.
+
+\begin{table}[!tbh]
+\centering
+\begin{tabular}{lccc}
+\toprule
+ & Train & Valid & Test \\
+\midrule
+RAGTruth QA, examples & 4416 & 476 & 875 \\
+RAGTruth QA, hallucinated & 31\% & 35\% & 18\% \\
+HaluEval subset, examples & 1403 & 201 & 396 \\
+HaluEval subset, hallucinated & 49\% & 52\% & 52\% \\
+\bottomrule
+\end{tabular}
+\caption{Dataset statistics. No example exceeded the 1800-token limit of the attention model.}
+\label{tab:statistics}
+\end{table}
+
+\begin{figure}[!tbh]
+\centering
+\includegraphics[width=\linewidth]{label_counts.pdf}
+\caption{Number of correct and hallucinated answers per split.}
+\label{fig:counts}
+\end{figure}
+
+In RAGTruth QA (train and test) the median length is 102 words for correct answers and 146 for hallucinated ones.
+
+\section{Experiments}
+\subsection{Metrics}
+The main metric is the area under the ROC curve (AUC-ROC), computed from classifier scores. It does not depend on a decision threshold, which matters because class balance differs between splits and corpora. We also report F1 within a corpus, with the threshold chosen on validation data. 95\% confidence intervals are bootstrap intervals (1000 resamples of source groups). Methods are also compared with a paired bootstrap test (5000 resamples of source groups), with $p$-values adjusted for 16 comparisons by the Holm procedure; for ModernBERT the AUC-ROC is averaged over three training seeds. F1 under transfer is omitted: the thresholds do not carry over and several methods predict a single class.
+
+\subsection{Experiment Setup}
+Each method is trained on one corpus and evaluated on the test splits of both (RT: RAGTruth, HE: HaluEval). All methods use the same examples.
+
+\subsection{Baselines and combinations}
+\textbf{Answer length} in words and \textbf{word overlap} (share of answer words found in the context), each with a logistic regression. Two combinations use a second logistic regression fitted on the validation split: \textbf{lookback + overlap} and \textbf{attention + overlap + length}; their inputs are the score of the attention classifier and the simple features.
+
+\section{Results}
+\subsection{Main comparison}
+\begin{table}[!tbh]
+\centering
+\small
+\begin{tabular}{lcccc}
+\toprule
+Method & RT$\to$RT & HE$\to$HE & RT$\to$HE & HE$\to$RT \\
+\midrule
+Answer length & .702 & .484 & .484 & .702 \\
+Word overlap & .728 & .923 & \textbf{.923} & .728 \\
+ModernBERT & .794 & .937 & .453 & .550 \\
+\midrule
+Lookback ratio & .861 & .982 & .710 & .757 \\
+Attention entropy & .845 & .969 & .749 & .704 \\
+Lookback + spread & .866 & .981 & .705 & .754 \\
+Lookback + entropy & .866 & .984 & .766 & .778 \\
+All attention & .869 & .988 & .756 & .772 \\
+\midrule
+Lookback + overlap & .861 & .988 & .822 & .762 \\
+Attention + overlap + length & \textbf{.871} & \textbf{.991} & .828 & \textbf{.781} \\
+\bottomrule
+\end{tabular}
+\caption{Test AUC-ROC (ModernBERT: seed 11; see Table~\ref{tab:seeds} for other seeds); the column header is training corpus $\to$ test corpus. Bold marks the highest point estimate, not necessarily a significant difference.}
+\label{tab:results}
+\end{table}
+
+\begin{table}[!tbh]
+\centering
+\begin{tabular}{lcc}
+\toprule
+Method & RT$\to$RT & HE$\to$HE \\
+\midrule
+Word overlap & .438 & .917 \\
+ModernBERT & .460 & .852 \\
+Lookback ratio & .597 & .925 \\
+All attention & .577 & .940 \\
+Attention + overlap + length & .593 & .963 \\
+\bottomrule
+\end{tabular}
+\caption{Test F1 within a corpus. Predicting ``hallucination'' everywhere gives about .31 on RAGTruth.}
+\end{table}
+
+\paragraph{Within a corpus.} The lookback ratio scores higher than ModernBERT on both corpora (0.861 [0.824, 0.896] against 0.794 [0.752, 0.833] on RAGTruth; 0.982 [0.968, 0.991] against 0.937 [0.912, 0.958] on HaluEval). These are marginal intervals for one seed; see Section~\ref{sec:robust} for paired tests and seeds. Attention also adds to the simple baseline: lookback + overlap improves on word overlap alone by 0.133 [0.092, 0.175] on RAGTruth and 0.064 [0.043, 0.087] on HaluEval.
+
+\paragraph{Transfer.} ModernBERT is close to chance in both directions (0.453 [0.399, 0.508] and 0.550 [0.501, 0.600]). From RAGTruth to HaluEval, word overlap (0.923) is clearly better than any learned method, and adding the lookback ratio to it lowers AUC-ROC by 0.101 [0.058, 0.140]. From HaluEval to RAGTruth, the best variants reach about 0.78, not far above answer length alone (0.702).
+
+\paragraph{Additional features.} Within a corpus, spread and entropy change AUC-ROC of the lookback ratio by less than 0.01. Entropy improves transfer by 0.056 [0.012, 0.103] (RT$\to$HE) and 0.020 [0.011, 0.029] (HE$\to$RT). Adding overlap and length to all attention features helps mainly for RT$\to$HE (+0.071 [0.057, 0.088]). The intervals are not corrected for multiple comparisons.
+
+\subsection{Seeds and paired tests}
+\label{sec:robust}
+We repeated the experiments with three seeds: for the logistic regressions the seed changes the train/validation split, for ModernBERT it changes the training run (Table~\ref{tab:seeds}). The test sets are fixed. The two sources of variation differ, so their standard deviations are not directly comparable.
+
+\begin{table}[!tbh]
+\centering
+\small
+\begin{tabular}{lcccc}
+\toprule
+Method & RT$\to$RT & HE$\to$HE & RT$\to$HE & HE$\to$RT \\
+\midrule
+ModernBERT & $.807\pm.013$ & $.948\pm.037$ & $.517\pm.061$ & $.513\pm.032$ \\
+Lookback ratio & $.863\pm.002$ & $.979\pm.002$ & $.728\pm.010$ & $.760\pm.001$ \\
+All attention & $.869\pm.002$ & $.985\pm.001$ & $.841\pm.018$ & $.768\pm.005$ \\
+\bottomrule
+\end{tabular}
+\caption{Test AUC-ROC, mean $\pm$ standard deviation over three seeds.}
+\label{tab:seeds}
+\end{table}
+
+In the paired tests both attention variants are better than the seed-averaged ModernBERT in all four directions (adjusted $p<0.01$). On HaluEval, however, the in-corpus advantage is not robust: ModernBERT ranges from 0.918 to 0.989 across seeds, and its best run exceeds the lookback ratio. Against word overlap, the lookback ratio is significantly better within both corpora and significantly worse for RT$\to$HE ($-0.214$), while for HE$\to$RT the difference ($+0.029$) is not significant. All attention features improve on the lookback ratio significantly only for HE$\to$RT ($+0.015$). The paired tests use the regression predictions of the main split, and three seeds give only a rough estimate of variability.
+
+\subsection{Role of answer length}
+Length alone reaches an AUC-ROC of 0.702 on RAGTruth. We split the test set into three groups of equal size by answer length (Table~\ref{tab:length}). Within the groups length alone drops to 0.54--0.61, while the lookback ratio stays at 0.83--0.85. The result is therefore not explained by length alone, although some variation in length remains within each group.
+
+\begin{table}[!tbh]
+\centering
+\begin{tabular}{lccc}
+\toprule
+Method & Short & Medium & Long \\
+\midrule
+Answer length & .584 & .537 & .609 \\
+Word overlap & .694 & .767 & .748 \\
+ModernBERT & .742 & .741 & .764 \\
+Lookback ratio & .828 & .836 & .846 \\
+\bottomrule
+\end{tabular}
+\caption{AUC-ROC on RAGTruth test by answer length (classifiers trained on RAGTruth).}
+\label{tab:length}
+\end{table}
+
+\subsection{Adding target examples}
+We add $k$ labelled examples of the target training split to the source training data and retrain the logistic regression ($C=0.01$, mean over five random draws, Figure~\ref{fig:fewshot}). With $k=400$, all attention features reach about 0.83 for HE$\to$RT (lookback ratio alone: 0.79) and 0.94 for RT$\to$HE (0.91), the latter comparable to word overlap (0.92). For HE$\to$RT both attention variants first drop at $k=25$--$50$; we did not investigate why. Word overlap is a single feature, so retraining does not change the ranking it produces.
+
+\begin{figure}[!tbh]
+\centering
+\includegraphics[width=\linewidth]{fewshot.pdf}
+\caption{AUC-ROC on the target test split against the number of added target examples. Bars show the standard deviation over five draws.}
+\label{fig:fewshot}
+\end{figure}
+
+\subsection{Individual heads}
+On RAGTruth most heads have AUC-ROC below 0.5 (Figure~\ref{fig:heads}), i.e.\ hallucinated answers attend less to the prompt, especially in the last layer. On HaluEval informative heads are fewer and scattered. The length check above was not repeated for individual heads.
+
+\begin{figure}[!tbh]
+\centering
+\includegraphics[width=\linewidth]{heads.pdf}
+\caption{AUC-ROC of the lookback ratio of single heads on the training splits (0.5: no separation).}
+\label{fig:heads}
+\end{figure}
+
+\subsection{Expectations and outcomes}
+After a pilot on 100 examples we expected attention features to be only slightly better than word overlap, ModernBERT to be the strongest method within a corpus, and the spread of the lookback ratio to help with long answers. The first and third were not supported by the full experiment; the second was not supported on RAGTruth and depends on the seed on HaluEval. The expectation that attention features would lose much of their quality under transfer was confirmed.
+
+\section{Conclusion}
+Attention features performed best within RAGTruth and were at least competitive within HaluEval, but no learned method matched its in-corpus quality after transfer, and word overlap was the strongest predictor when moving from RAGTruth to HaluEval. Cross-corpus evaluation and simple baselines should be part of reporting such detectors. A small amount of target annotation helps attention features considerably.
+
+\paragraph{Limitations.} One LLM and one encoder; only three seeds; the attention model reads answers generated by other models; only QA data; a length-matched HaluEval subset; a coarse control for answer length on RAGTruth.
+
+\paragraph{Future work.} More seeds, especially for the encoder; the summarisation and data-to-text tasks of RAGTruth; per-corpus feature normalisation or other domain adaptation; selection of heads that are stable across corpora; restricting the lookback ratio to context tokens only; token-level detection.
+
+\bibliographystyle{apalike}
+\bibliography{lit}
+\end{document}
