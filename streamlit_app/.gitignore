@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+venv/
+.venv/
+.idea/
+.env
+.env.*
+.DS_Store
+
+.streamlit/secrets.toml
