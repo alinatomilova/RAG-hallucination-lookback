@@ -1,4 +1,0 @@
-streamlit
-torch
-transformers>=5.0
-torchvision
